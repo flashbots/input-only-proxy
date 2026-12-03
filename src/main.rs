@@ -1,8 +1,12 @@
 /*
- * TLS-Enabled Timing-Isolated Input Only Proxy (Improved)
- * 
- * Combines TLS encryption with all security features from main.rs:
- * - Ed25519-based mutual TLS authentication
+ * TLS-Enabled Timing-Isolated Input Only Proxy
+ *
+ * - Post-quantum TLS 1.3: X25519MLKEM768 key exchange only, ML-DSA
+ *   certificates (server ML-DSA-65, client ML-DSA-44)
+ * - Hybrid client authentication with the searcher's ssh-mldsa44-ed25519
+ *   key: the client certificate must carry the key's ML-DSA-44 half, and the
+ *   client must then send an Ed25519 signature (the key's Ed25519 half) over
+ *   a TLS exporter value. Both must verify, as for the SSH composite key.
  * - Timing isolation via unbounded channels
  * - Unix socket verification
  * - Connection timeouts and proper error handling
@@ -10,12 +14,13 @@
  */
 
 use anyhow::{bail, Context, Result};
+use base64::Engine;
 use clap::Parser;
 use ed25519_dalek::VerifyingKey;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DistinguishedName, SignatureScheme};
-use ssh_key::PublicKey;
 use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
@@ -23,6 +28,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 use tokio::sync::mpsc;
@@ -32,8 +38,25 @@ use x509_parser::prelude::*;
 
 const READ_BUFFER_SIZE: usize = 64 * 1024; // 64KB chunks
 
+/// The only accepted searcher key type (OpenSSH 10.6+).
+const SEARCHER_KEY_TYPE: &str = "ssh-mldsa44-ed25519";
+const MLDSA44_PUBLIC_KEY_LEN: usize = 1312;
+const ED25519_PUBLIC_KEY_LEN: usize = 32;
+
+/// OIDs of the ML-DSA public key algorithms (FIPS 204, RFC 9881)
+const OID_ML_DSA_44: &str = "2.16.840.1.101.3.4.3.17";
+const OID_ML_DSA_65: &str = "2.16.840.1.101.3.4.3.18";
+
+/// Ed25519 binding: after the TLS handshake the client sends a 64-byte
+/// Ed25519 signature over BINDING_CONTEXT || TLS-Exporter(BINDING_LABEL, no
+/// context, 32 bytes). See README.md.
+pub const BINDING_LABEL: &[u8] = b"EXPORTER-flashbox-input-only-proxy-ed25519";
+pub const BINDING_CONTEXT: &[u8] = b"flashbox input-only-proxy ed25519 binding v1\0";
+pub const BINDING_EXPORTER_LEN: usize = 32;
+const BINDING_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Parser)]
-#[clap(about = "TLS-enabled timing-isolated proxy with ed25519 authentication")]
+#[clap(about = "TLS-enabled timing-isolated proxy with post-quantum ML-DSA-44 + Ed25519 authentication")]
 struct Config {
     /// Address and port to listen on for TLS connections
     #[clap(long, default_value = "0.0.0.0:27018")]
@@ -43,7 +66,7 @@ struct Config {
     #[clap(long, default_value = "/persistent/input/input.sock")]
     unix_socket: PathBuf,
 
-    /// Path to Ed25519 public key in SSH format for client cert verification
+    /// Path to the searcher's ssh-mldsa44-ed25519 public key ("<type> <base64>")
     #[clap(long, default_value = "/etc/searcher_key")]
     pubkey_file: PathBuf,
 
@@ -55,31 +78,68 @@ struct Config {
     cert_base_path: PathBuf,
 }
 
-/// Load Ed25519 public key from SSH format (handles both full and base64-only formats)
-async fn load_ed25519_pubkey(path: &Path) -> Result<VerifyingKey> {
+/// The two halves of the searcher's ssh-mldsa44-ed25519 public key.
+#[derive(Debug, Clone)]
+struct SearcherKey {
+    mldsa44: Vec<u8>,
+    ed25519: VerifyingKey,
+}
+
+/// Read an RFC 4251 "string" (uint32 length + bytes) from the front of `b`.
+fn read_ssh_string<'a>(b: &mut &'a [u8]) -> Result<&'a [u8]> {
+    if b.len() < 4 {
+        bail!("truncated length");
+    }
+    let n = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
+    if b.len() - 4 < n {
+        bail!("length exceeds data");
+    }
+    let (s, rest) = b[4..].split_at(n);
+    *b = rest;
+    Ok(s)
+}
+
+/// Parse "ssh-mldsa44-ed25519 <base64> [comment]". Any other key type is rejected.
+fn parse_searcher_key(contents: &str) -> Result<SearcherKey> {
+    let mut fields = contents.split_whitespace();
+    let key_type = fields.next().context("empty key file")?;
+    if key_type != SEARCHER_KEY_TYPE {
+        bail!("unsupported key type {:?}, only {} is accepted", key_type, SEARCHER_KEY_TYPE);
+    }
+    let b64 = fields.next().context("missing base64 key")?;
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .context("invalid base64")?;
+
+    let mut b = blob.as_slice();
+    if read_ssh_string(&mut b)? != SEARCHER_KEY_TYPE.as_bytes() {
+        bail!("key blob type does not match {}", SEARCHER_KEY_TYPE);
+    }
+    let pk = read_ssh_string(&mut b)?;
+    if !b.is_empty() {
+        bail!("trailing data after public key");
+    }
+    if pk.len() != MLDSA44_PUBLIC_KEY_LEN + ED25519_PUBLIC_KEY_LEN {
+        bail!("public key is {} bytes, expected {}", pk.len(), MLDSA44_PUBLIC_KEY_LEN + ED25519_PUBLIC_KEY_LEN);
+    }
+    let (mldsa44, ed) = pk.split_at(MLDSA44_PUBLIC_KEY_LEN);
+    let ed25519 = VerifyingKey::from_bytes(ed.try_into().unwrap())
+        .context("invalid Ed25519 public key")?;
+    Ok(SearcherKey { mldsa44: mldsa44.to_vec(), ed25519 })
+}
+
+async fn load_searcher_key(path: &Path) -> Result<SearcherKey> {
     let contents = tokio::fs::read_to_string(path).await
         .with_context(|| format!("Failed to read public key: {:?}", path))?;
+    parse_searcher_key(contents.trim())
+        .with_context(|| format!("Invalid searcher key in {:?}", path))
+}
 
-    let contents = contents.trim();
-
-    // Handle both formats:
-    // 1. Full SSH: "ssh-ed25519 AAAAC3Nza..."
-    // 2. Base64 only: "AAAAC3Nza..."
-    let ssh_key_str = if !contents.starts_with("ssh-ed25519 ") && !contents.is_empty() {
-        info!("Key file contains base64 only, adding ssh-ed25519 prefix");
-        format!("ssh-ed25519 {}", contents)
-    } else {
-        contents.to_string()
-    };
-
-    let ssh_key = PublicKey::from_openssh(&ssh_key_str)
-        .context("Invalid SSH public key format")?;
-
-    let ed25519_key = ssh_key.key_data().ed25519()
-        .context("Key is not Ed25519 - only Ed25519 keys supported")?;
-
-    VerifyingKey::from_bytes(ed25519_key.as_ref())
-        .context("Invalid Ed25519 key bytes")
+/// TLS 1.3 crypto provider: aws-lc-rs, hybrid post-quantum key exchange only.
+fn crypto_provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider
 }
 
 /// Connect to Unix socket with timeout
@@ -97,21 +157,25 @@ async fn connect_to_container(socket_path: &Path) -> Result<UnixStream> {
         .with_context(|| format!("Failed to connect to: {}", socket_path.display()))
 }
 
-/// Custom certificate verifier that checks ed25519 public key
+/// Client certificate verifier: the certificate must carry exactly the
+/// ML-DSA-44 half of the searcher's key, and the handshake signature must be
+/// ML-DSA-44. The Ed25519 half is checked after the handshake.
 #[derive(Debug)]
-struct Ed25519CertVerifier {
-    expected_pubkey: VerifyingKey,
+struct MlDsaCertVerifier {
+    expected_mldsa44: Vec<u8>,
+    algorithms: WebPkiSupportedAlgorithms,
 }
 
-impl Ed25519CertVerifier {
-    fn new(pubkey: VerifyingKey) -> Arc<Self> {
+impl MlDsaCertVerifier {
+    fn new(expected_mldsa44: Vec<u8>, provider: &CryptoProvider) -> Arc<Self> {
         Arc::new(Self {
-            expected_pubkey: pubkey,
+            expected_mldsa44,
+            algorithms: provider.signature_verification_algorithms,
         })
     }
 }
 
-impl ClientCertVerifier for Ed25519CertVerifier {
+impl ClientCertVerifier for MlDsaCertVerifier {
     fn offer_client_auth(&self) -> bool {
         true // Require client cert
     }
@@ -126,31 +190,26 @@ impl ClientCertVerifier for Ed25519CertVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        // Parse the certificate
         let (_, cert) = X509Certificate::from_der(end_entity.as_ref())
             .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
 
-        // Extract the public key
         let public_key = cert.public_key();
-
-        // Check if it's ed25519
-        if public_key.algorithm.algorithm != x509_parser::oid_registry::OID_SIG_ED25519 {
+        if public_key.algorithm.algorithm.to_id_string() != OID_ML_DSA_44
+            || public_key.algorithm.parameters.is_some()
+        {
+            warn!("Client certificate rejected - not an ML-DSA-44 key");
             return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::BadSignature
+                rustls::CertificateError::ApplicationVerificationFailure,
             ));
         }
 
-        // Extract raw ed25519 public key bytes (32 bytes)
-        let raw_key = public_key.subject_public_key.as_ref();
-
-        // Compare with our expected public key
-        if raw_key.len() == 32 && raw_key == self.expected_pubkey.as_bytes() {
-            info!("Client certificate validated successfully");
+        if public_key.subject_public_key.as_ref() == self.expected_mldsa44.as_slice() {
+            info!("Client certificate ML-DSA-44 key matches the searcher key");
             Ok(ClientCertVerified::assertion())
         } else {
             warn!("Client certificate validation failed - pubkey mismatch");
             Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure
+                rustls::CertificateError::ApplicationVerificationFailure,
             ))
         }
     }
@@ -172,39 +231,18 @@ impl ClientCertVerifier for Ed25519CertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        // Verify ed25519 signature during handshake
-        if dss.scheme != SignatureScheme::ED25519 {
+        if dss.scheme != SignatureScheme::ML_DSA_44 {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::BadSignature
             ));
         }
-
-        // Parse certificate to get public key
-        let (_, x509_cert) = X509Certificate::from_der(cert.as_ref())
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-
-        let public_key_bytes = x509_cert.public_key().subject_public_key.as_ref();
-        if public_key_bytes.len() != 32 {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::BadSignature
-            ));
-        }
-
-        // Verify signature using ed25519
-        let verifying_key = VerifyingKey::from_bytes(public_key_bytes.try_into().unwrap())
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature))?;
-
-        let signature = ed25519_dalek::Signature::from_slice(dss.signature())
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature))?;
-
-        verifying_key.verify_strict(message, &signature)
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature))?;
-
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        // Verifies with the key from the certificate, which verify_client_cert
+        // already matched against the searcher key.
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+        vec![SignatureScheme::ML_DSA_44]
     }
 }
 
@@ -218,7 +256,7 @@ fn generate_and_store_cert(cert_path: &Path, key_path: &Path) -> Result<()> {
         rcgen::SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
     ];
 
-    let keypair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let keypair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let cert = params.self_signed(&keypair)?;
 
     // Save certificate and key to separate files
@@ -271,7 +309,17 @@ async fn load_or_generate_server_cert(
     let key_path = cert_base_path.with_extension("key");
 
     if cert_path.exists() && key_path.exists() {
-        // Load existing certificate and key
+        // Load existing certificate and key, unless it is not ML-DSA-65
+        // (for example an Ed25519 certificate from an older version)
+        let (certs, key) = load_cert_and_key(&cert_path, &key_path)?;
+        let is_mldsa65 = X509Certificate::from_der(certs[0].as_ref())
+            .map(|(_, c)| c.public_key().algorithm.algorithm.to_id_string() == OID_ML_DSA_65)
+            .unwrap_or(false);
+        if is_mldsa65 {
+            return Ok((certs, key));
+        }
+        warn!("Existing server certificate is not ML-DSA-65, generating a new one");
+        generate_and_store_cert(&cert_path, &key_path)?;
         load_cert_and_key(&cert_path, &key_path)
     } else {
         // Create parent directory if needed
@@ -401,13 +449,46 @@ async fn forward_with_timing_isolation(
     Ok(())
 }
 
+/// Message the client signs with the Ed25519 half of its key.
+pub fn binding_message(exporter: &[u8; BINDING_EXPORTER_LEN]) -> Vec<u8> {
+    [BINDING_CONTEXT, exporter.as_slice()].concat()
+}
+
+/// Second half of the hybrid authentication: read the client's 64-byte
+/// Ed25519 signature over the TLS exporter value and verify it. Nothing is
+/// forwarded to the container before this succeeds.
+async fn verify_ed25519_binding(
+    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    key: &VerifyingKey,
+) -> Result<()> {
+    let exporter = stream
+        .get_ref()
+        .1
+        .export_keying_material([0u8; BINDING_EXPORTER_LEN], BINDING_LABEL, None)
+        .context("TLS exporter failed")?;
+
+    let mut sig = [0u8; 64];
+    tokio::time::timeout(BINDING_TIMEOUT, stream.read_exact(&mut sig))
+        .await
+        .context("Timeout waiting for Ed25519 binding signature")?
+        .context("Failed to read Ed25519 binding signature")?;
+
+    key.verify_strict(&binding_message(&exporter), &ed25519_dalek::Signature::from_bytes(&sig))
+        .context("Invalid Ed25519 binding signature")
+}
+
 /// Handle client connection with TLS and timing isolation
 async fn handle_client(
-    stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     unix_path: PathBuf,
     client_addr: SocketAddr,
+    ed25519: VerifyingKey,
 ) -> Result<()> {
     info!("TLS connection established with {}", client_addr);
+
+    verify_ed25519_binding(&mut stream, &ed25519).await
+        .with_context(|| format!("Ed25519 binding failed for {}", client_addr))?;
+    info!("Client {} authenticated (ML-DSA-44 + Ed25519)", client_addr);
 
     // Forward data with timing isolation
     forward_with_timing_isolation(stream, &unix_path).await
@@ -419,11 +500,6 @@ async fn handle_client(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Install the default crypto provider (ring)
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
-
     let config = Config::parse();
 
     // Initialize logging
@@ -436,9 +512,9 @@ async fn main() -> Result<()> {
     info!("Listening on {}", config.listen);
     info!("Unix socket: {}", config.unix_socket.display());
 
-    // Load ed25519 public key for client verification
-    let pubkey = load_ed25519_pubkey(&config.pubkey_file).await?;
-    info!("Loaded Ed25519 public key: {}", config.pubkey_file.display());
+    // Load the searcher's ssh-mldsa44-ed25519 public key
+    let searcher_key = load_searcher_key(&config.pubkey_file).await?;
+    info!("Loaded {} public key: {}", SEARCHER_KEY_TYPE, config.pubkey_file.display());
 
     // Create socket directory if needed
     if let Some(parent) = config.unix_socket.parent() {
@@ -451,10 +527,12 @@ async fn main() -> Result<()> {
         &config.cert_base_path
     ).await?;
 
-    // Configure TLS with custom client cert verifier
-    let verifier = Ed25519CertVerifier::new(pubkey);
-    
-    let tls_config = rustls::ServerConfig::builder()
+    // TLS 1.3 only, X25519MLKEM768 only, ML-DSA-44 client certificates only
+    let provider = Arc::new(crypto_provider());
+    let verifier = MlDsaCertVerifier::new(searcher_key.mldsa44.clone(), &provider);
+
+    let tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(cert_chain, key_der)?;
 
@@ -472,13 +550,14 @@ async fn main() -> Result<()> {
 
                 let tls_acceptor = tls_acceptor.clone();
                 let unix_path = config.unix_socket.clone();
-                
+                let ed25519 = searcher_key.ed25519;
+
                 // Handle each connection in separate task
                 tokio::spawn(async move {
                     // Perform TLS handshake with client certificate validation
                     match tls_acceptor.accept(tcp_stream).await {
                         Ok(tls_stream) => {
-                            if let Err(e) = handle_client(tls_stream, unix_path, addr).await {
+                            if let Err(e) = handle_client(tls_stream, unix_path, addr, ed25519).await {
                                 error!("Client handling error for {}: {:#}", addr, e);
                             }
                         }
@@ -489,6 +568,57 @@ async fn main() -> Result<()> {
                 });
             }
             Err(e) => error!("Failed to accept connection: {}", e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ssh_string(b: &[u8]) -> Vec<u8> {
+        let mut v = (b.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(b);
+        v
+    }
+
+    fn key_line(key_type: &str, pk: &[u8], extra: &[u8]) -> String {
+        let mut blob = ssh_string(key_type.as_bytes());
+        blob.extend(ssh_string(pk));
+        blob.extend_from_slice(extra);
+        format!("{} {}", SEARCHER_KEY_TYPE, base64::engine::general_purpose::STANDARD.encode(blob))
+    }
+
+    fn test_pk() -> Vec<u8> {
+        let mut pk = vec![7u8; MLDSA44_PUBLIC_KEY_LEN];
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]).verifying_key();
+        pk.extend_from_slice(ed.as_bytes());
+        pk
+    }
+
+    #[test]
+    fn parses_valid_key() {
+        let pk = test_pk();
+        let k = parse_searcher_key(&(key_line(SEARCHER_KEY_TYPE, &pk, b"") + " comment")).unwrap();
+        assert_eq!(k.mldsa44, pk[..MLDSA44_PUBLIC_KEY_LEN]);
+        assert_eq!(k.ed25519.as_bytes(), &pk[MLDSA44_PUBLIC_KEY_LEN..]);
+    }
+
+    #[test]
+    fn rejects_invalid_keys() {
+        let pk = test_pk();
+        let good = key_line(SEARCHER_KEY_TYPE, &pk, b"");
+        let b64 = good.split(' ').nth(1).unwrap();
+        for bad in [
+            String::new(),
+            b64.to_string(),
+            format!("ssh-ed25519 {}", b64),
+            key_line("ssh-ed25519", &pk, b""),
+            key_line(SEARCHER_KEY_TYPE, &pk[1..], b""),
+            key_line(SEARCHER_KEY_TYPE, &pk, b"x"),
+            format!("{} !!!", SEARCHER_KEY_TYPE),
+        ] {
+            assert!(parse_searcher_key(&bad).is_err(), "accepted: {:.60}", bad);
         }
     }
 }

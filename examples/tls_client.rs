@@ -1,4 +1,7 @@
 use anyhow::{Context, Result};
+use ed25519_dalek::pkcs8::DecodePrivateKey;
+use ed25519_dalek::Signer;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use std::env;
@@ -8,6 +11,17 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+
+// Must match src/main.rs (see README.md, "Authentication")
+const BINDING_LABEL: &[u8] = b"EXPORTER-flashbox-input-only-proxy-ed25519";
+const BINDING_CONTEXT: &[u8] = b"flashbox input-only-proxy ed25519 binding v1\0";
+
+/// TLS 1.3 crypto provider: aws-lc-rs, hybrid post-quantum key exchange only.
+fn crypto_provider() -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    Arc::new(provider)
+}
 
 /// Load client certificate and private key from PEM file
 fn load_client_credentials(cert_path: &str) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
@@ -61,7 +75,8 @@ fn create_secure_tls_config(
     private_key: PrivateKeyDer<'static>,
     root_store: RootCertStore,
 ) -> Result<ClientConfig> {
-    Ok(ClientConfig::builder()
+    Ok(ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(root_store)
         .with_client_auth_cert(certs, private_key)?)
 }
@@ -71,10 +86,29 @@ fn create_insecure_tls_config(
     certs: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> Result<ClientConfig> {
-    Ok(ClientConfig::builder()
+    Ok(ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
         .with_client_auth_cert(certs, private_key)?)
+}
+
+/// Second half of the hybrid authentication: sign the TLS exporter value with
+/// the Ed25519 half of the SSH key and send the 64-byte signature first.
+async fn send_ed25519_binding(
+    tls_stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    ed25519: &ed25519_dalek::SigningKey,
+) -> Result<()> {
+    let exporter = tls_stream
+        .get_ref()
+        .1
+        .export_keying_material([0u8; 32], BINDING_LABEL, None)
+        .context("TLS exporter failed")?;
+    let message = [BINDING_CONTEXT, exporter.as_slice()].concat();
+    let signature = ed25519.sign(&message);
+    tls_stream.write_all(&signature.to_bytes()).await?;
+    tls_stream.flush().await?;
+    Ok(())
 }
 
 /// Verify TLS connection by attempting to read (input-only proxy won't send data)
@@ -135,19 +169,13 @@ async fn interactive_send_loop(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Install the default crypto provider (ring)
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
-
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 || args.len() > 4 {
-        eprintln!("Usage: {} <server:port> <client-cert.pem> [server-cert.pem]", args[0]);
-        eprintln!("Example: {} 127.0.0.1:27018 client-cert.pem", args[0]);
-        eprintln!("Example: {} 127.0.0.1:27018 client-cert.pem server-cert.pem", args[0]);
+    if args.len() < 4 || args.len() > 5 {
+        eprintln!("Usage: {} <server:port> <client-cert.pem> <client-ed25519.pem> [server-cert.pem]", args[0]);
+        eprintln!("Example: {} 127.0.0.1:27018 client-cert.pem client-ed25519.pem server.crt", args[0]);
         eprintln!("");
-        eprintln!("Generate client-cert.pem using:");
-        eprintln!("  ./ssh_to_tls_cert.py ~/.ssh/id_ed25519 client-cert.pem");
+        eprintln!("Generate client-cert.pem and client-ed25519.pem from your ssh-mldsa44-ed25519 key:");
+        eprintln!("  ./scripts/ssh_to_tls_cert.py ~/.ssh/id_mldsa44_ed25519 client-cert.pem client-ed25519.pem");
         eprintln!("");
         eprintln!("Optional: Provide server-cert.pem for proper certificate verification");
         eprintln!("Without server-cert.pem, any server certificate will be accepted (testing only)");
@@ -156,7 +184,8 @@ async fn main() -> Result<()> {
 
     let server_addr = &args[1];
     let cert_path = &args[2];
-    let server_cert_path = args.get(3);
+    let ed25519_path = &args[3];
+    let server_cert_path = args.get(4);
 
     println!("Connecting to TLS proxy at {}", server_addr);
     println!("Using client certificate: {}", cert_path);
@@ -166,9 +195,11 @@ async fn main() -> Result<()> {
         println!("Warning: No server certificate provided - accepting any server cert (insecure)");
     }
 
-    // Load client credentials
+    // Load client credentials (ML-DSA-44 certificate + key, Ed25519 key)
     let (certs, private_key) = load_client_credentials(cert_path)?;
-    
+    let ed25519 = ed25519_dalek::SigningKey::read_pkcs8_pem_file(ed25519_path)
+        .map_err(|e| anyhow::anyhow!("Failed to load Ed25519 key {}: {}", ed25519_path, e))?;
+
     // Configure TLS based on whether server certificate is provided
     let tls_config = if let Some(server_cert_path) = server_cert_path {
         // Secure mode: verify server certificate
@@ -189,12 +220,15 @@ async fn main() -> Result<()> {
     let server_name = ServerName::try_from("localhost")?;
     let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
 
+    // Send the Ed25519 binding signature
+    send_ed25519_binding(&mut tls_stream, &ed25519).await?;
+
     // Verify the connection is established
     verify_tls_connection(&mut tls_stream).await?;
 
     // Interactive loop to send data
     interactive_send_loop(&mut tls_stream).await?;
-    
+
     println!("Closing connection");
     Ok(())
 }
@@ -236,12 +270,9 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
     
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         vec![
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::ML_DSA_65,
+            rustls::SignatureScheme::ML_DSA_44,
+            rustls::SignatureScheme::ML_DSA_87,
         ]
     }
 }

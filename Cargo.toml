@@ -4,23 +4,26 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Unidirectional TCP to Unix socket proxy with Ed25519 authentication for TDX environments"
+description = "Unidirectional TCP to Unix socket proxy with post-quantum (ML-DSA-44 + Ed25519) authentication for TDX environments"
 homepage = "https://github.com/flashbots/input-only-proxy"
 repository = "https://github.com/flashbots/input-only-proxy"
 
 [dependencies]
 tokio = { version = "1.49.0", features = ["full"] }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
-ssh-key = { version = "0.6.7", features = ["ed25519"] }
 anyhow = "1"
+base64 = "0.22"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 clap = { version = "4.5.54", features = ["derive", "env"] }
 libc = "0.2"
 
 # TLS support
-rustls = { version = "0.23", features = ["std", "ring"] }
-tokio-rustls = "0.26"
-rcgen = { version = "0.14.7", features = ["crypto"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
+rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rustls-pemfile = "2.2.0"
 x509-parser = "0.18.0"
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.2.0", features = ["pkcs8", "pem"] }
