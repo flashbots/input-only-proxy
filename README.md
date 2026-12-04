@@ -7,6 +7,7 @@ A unidirectional TCP to Unix socket proxy with TLS encryption and Ed25519 authen
 This proxy allows authenticated clients to stream data into a container through a Unix socket. It provides:
 
 - **TLS 1.3 encryption** with mutual authentication
+- **Post-quantum key exchange**: `X25519MLKEM768` (hybrid ML-KEM-768 + X25519) only
 - **Ed25519 authentication** using existing SSH public keys
 - **Unidirectional data flow** (TCP client → Unix socket only)
 - **Support for large data transfers** (multi-GB streaming)
@@ -46,7 +47,7 @@ sequenceDiagram
 
 ## Key Security Properties
 
-1. **Encryption**: Full TLS 1.3 encryption for all data
+1. **Encryption**: Full TLS 1.3 encryption for all data. The only key exchange group is the hybrid `X25519MLKEM768`, so recorded traffic cannot be decrypted later by a quantum computer that breaks X25519. Clients that offer only classical groups (for example only `X25519`) fail the handshake.
 2. **Authentication**: Only clients with the private key can connect (Ed25519 mTLS)
 3. **Timing Isolation**: The unbounded channel between TLS reader and Unix writer prevents the container's consumption speed from affecting TCP timing, preventing timing side-channel attacks
 4. **Unidirectional**: Data flows only from client to container, no backchannel
@@ -73,6 +74,12 @@ cargo build --release
 ```
 
 ### Client
+
+Clients must support TLS 1.3 with the `X25519MLKEM768` key exchange group, for example:
+- rustls ≥ 0.23.27 with the aws-lc-rs provider (its default provider offers `X25519MLKEM768`)
+- OpenSSL ≥ 3.5
+- Go ≥ 1.24 (`crypto/tls`)
+
 ```bash
 # Step 1: Convert SSH key to TLS certificate (one time)
 ./scripts/ssh_to_tls_cert.py ~/.ssh/id_ed25519 client-cert.pem
@@ -124,7 +131,7 @@ cargo run --example tls_client -- 127.0.0.1:27018 client-cert.pem /tmp/test-prox
 
 ## Security Features
 
-- **TLS 1.3 Encryption**: All data is encrypted in transit
+- **TLS 1.3 Encryption**: All data is encrypted in transit, with `X25519MLKEM768` post-quantum key exchange
 - **Mutual Authentication**: Client certificates derived from SSH Ed25519 keys
 - **Unidirectional flow**: Data flows only from client to container (no backchannel)
 - **Timing isolation**: Unbounded buffering prevents timing side-channel attacks

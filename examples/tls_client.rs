@@ -55,13 +55,21 @@ fn load_server_root_cert(server_cert_path: &str) -> Result<RootCertStore> {
     Ok(root_store)
 }
 
+/// TLS 1.3 only, X25519MLKEM768 key exchange only (same as the proxy)
+fn config_builder() -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    Ok(ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?)
+}
+
 /// Create TLS configuration with proper certificate verification
 fn create_secure_tls_config(
     certs: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
     root_store: RootCertStore,
 ) -> Result<ClientConfig> {
-    Ok(ClientConfig::builder()
+    Ok(config_builder()?
         .with_root_certificates(root_store)
         .with_client_auth_cert(certs, private_key)?)
 }
@@ -71,7 +79,7 @@ fn create_insecure_tls_config(
     certs: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> Result<ClientConfig> {
-    Ok(ClientConfig::builder()
+    Ok(config_builder()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
         .with_client_auth_cert(certs, private_key)?)
@@ -135,11 +143,6 @@ async fn interactive_send_loop(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Install the default crypto provider (ring)
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
-
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 || args.len() > 4 {
         eprintln!("Usage: {} <server:port> <client-cert.pem> [server-cert.pem]", args[0]);

@@ -208,6 +208,22 @@ impl ClientCertVerifier for Ed25519CertVerifier {
     }
 }
 
+/// TLS 1.3 only, X25519MLKEM768 key exchange only, Ed25519 client certificate
+/// matching the searcher key required.
+fn server_config(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key_der: PrivateKeyDer<'static>,
+    pubkey: VerifyingKey,
+) -> Result<rustls::ServerConfig> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+
+    Ok(rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(Ed25519CertVerifier::new(pubkey))
+        .with_single_cert(cert_chain, key_der)?)
+}
+
 /// Generate and save a self-signed certificate for the server
 fn generate_and_store_cert(cert_path: &Path, key_path: &Path) -> Result<()> {
     use rcgen::CertificateParams;
@@ -419,11 +435,6 @@ async fn handle_client(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Install the default crypto provider (ring)
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
-
     let config = Config::parse();
 
     // Initialize logging
@@ -451,12 +462,7 @@ async fn main() -> Result<()> {
         &config.cert_base_path
     ).await?;
 
-    // Configure TLS with custom client cert verifier
-    let verifier = Ed25519CertVerifier::new(pubkey);
-    
-    let tls_config = rustls::ServerConfig::builder()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(cert_chain, key_der)?;
+    let tls_config = server_config(cert_chain, key_der, pubkey)?;
 
     let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
 
@@ -490,5 +496,90 @@ async fn main() -> Result<()> {
             }
             Err(e) => error!("Failed to accept connection: {}", e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    use rustls::pki_types::ServerName;
+
+    /// Self-signed Ed25519 client certificate and its raw public key
+    fn ed25519_client() -> (CertificateDer<'static>, PrivateKeyDer<'static>, VerifyingKey) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["searcher-client".into()]).unwrap()
+            .self_signed(&key).unwrap();
+        let pubkey = VerifyingKey::from_bytes(key.public_key_raw().try_into().unwrap()).unwrap();
+        (cert.der().clone(), PrivateKeyDer::Pkcs8(key.serialize_der().into()), pubkey)
+    }
+
+    /// Handshake over an in-memory pipe; returns (client result, server result).
+    async fn handshake(
+        searcher_key: VerifyingKey,
+        client_cert: CertificateDer<'static>,
+        client_key: PrivateKeyDer<'static>,
+        client_kx: &'static dyn rustls::crypto::SupportedKxGroup,
+    ) -> (
+        std::io::Result<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>>,
+        std::io::Result<tokio_rustls::server::TlsStream<tokio::io::DuplexStream>>,
+    ) {
+        // Server identity from the production code path, in a throwaway location
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("iop-test-{}-{}", std::process::id(), n));
+        let (chain, key) = load_or_generate_server_cert(&base).await.unwrap();
+        std::fs::remove_file(base.with_extension("crt")).unwrap();
+        std::fs::remove_file(base.with_extension("key")).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(chain[0].clone()).unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config(chain, key, searcher_key).unwrap()));
+
+        let mut provider = default_provider();
+        provider.kx_groups = vec![client_kx];
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13]).unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![client_cert], client_key).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::join!(
+            connector.connect(ServerName::try_from("localhost").unwrap(), client_io),
+            acceptor.accept(server_io),
+        )
+    }
+
+    fn server_error<T>(result: std::io::Result<T>) -> rustls::Error {
+        let err = result.err().expect("server accepted the handshake");
+        err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()).unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn searcher_cert_with_hybrid_kx_is_accepted() {
+        let (cert, key, pubkey) = ed25519_client();
+        let (client, server) = handshake(pubkey, cert, key, kx_group::X25519MLKEM768).await;
+        server.unwrap();
+        let group = client.unwrap().get_ref().1.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn classical_only_client_is_rejected() {
+        let (cert, key, pubkey) = ed25519_client();
+        let (client, server) = handshake(pubkey, cert, key, kx_group::X25519).await;
+        assert!(client.is_err());
+        assert_eq!(server_error(server), rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon));
+    }
+
+    #[tokio::test]
+    async fn other_ed25519_key_is_rejected() {
+        let (cert, key, _) = ed25519_client();
+        let (_, _, searcher_key) = ed25519_client();
+        let (_, server) = handshake(searcher_key, cert, key, kx_group::X25519MLKEM768).await;
+        assert_eq!(
+            server_error(server),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure)
+        );
     }
 }
