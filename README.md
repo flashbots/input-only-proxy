@@ -6,7 +6,7 @@ A unidirectional TCP to Unix socket proxy with TLS encryption and Ed25519 authen
 
 This proxy allows authenticated clients to stream data into a container through a Unix socket. It provides:
 
-- **TLS 1.3 encryption** with mutual authentication
+- **TLS 1.3 encryption** with required hybrid `X25519MLKEM768` key exchange and mutual authentication
 - **Ed25519 authentication** using existing SSH public keys
 - **Unidirectional data flow** (TCP client → Unix socket only)
 - **Support for large data transfers** (multi-GB streaming)

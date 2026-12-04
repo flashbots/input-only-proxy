@@ -419,8 +419,9 @@ async fn handle_client(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Install the default crypto provider (ring)
-    rustls::crypto::ring::default_provider()
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
@@ -454,7 +455,7 @@ async fn main() -> Result<()> {
     // Configure TLS with custom client cert verifier
     let verifier = Ed25519CertVerifier::new(pubkey);
     
-    let tls_config = rustls::ServerConfig::builder()
+    let tls_config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_client_cert_verifier(verifier)
         .with_single_cert(cert_chain, key_der)?;
 
