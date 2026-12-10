@@ -23,4 +23,4 @@ jobs:
         run: cargo install --locked cargo-audit@0.22.1
 
       - name: Run cargo audit
-        run: cargo audit --file Cargo.lock
+        run: cargo audit --deny warnings --file Cargo.lock
