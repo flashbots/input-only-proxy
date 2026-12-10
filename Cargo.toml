@@ -2,7 +2,7 @@
 name = "input-only-proxy"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 description = "Unidirectional TCP to Unix socket proxy with ML-DSA-44 authentication for TDX environments"
 homepage = "https://github.com/flashbots/input-only-proxy"
