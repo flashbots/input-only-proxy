@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use std::env;
-use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -11,40 +11,26 @@ use tokio_rustls::TlsConnector;
 
 /// Load client certificate and private key from PEM file
 fn load_client_credentials(cert_path: &str) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let cert_file = File::open(cert_path)
-        .with_context(|| format!("Failed to open certificate file: {}", cert_path))?;
-    let mut reader = BufReader::new(cert_file);
-    
-    // rustls-pemfile can parse both private keys and certificates from the same file
-    let certs = rustls_pemfile::certs(&mut reader)
-        .collect::<Result<Vec<_>, _>>()
-        .context("Failed to parse certificates")?;
-    
-    // Reopen file to read private key (reader position has moved)
-    let cert_file = File::open(cert_path)?;
-    let mut reader = BufReader::new(cert_file);
-    
-    let private_key = rustls_pemfile::private_key(&mut reader)
-        .context("Failed to parse private key")?
-        .context("No private key found in PEM file")?;
-    
+    // The file holds both the certificates and the private key
+    let certs = CertificateDer::pem_file_iter(cert_path)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .with_context(|| format!("Failed to read certificates from {}", cert_path))?;
+    let private_key = PrivateKeyDer::from_pem_file(cert_path)
+        .with_context(|| format!("Failed to read private key from {}", cert_path))?;
+
     Ok((certs, private_key))
 }
 
 /// Load server certificate and create root certificate store
 fn load_server_root_cert(server_cert_path: &str) -> Result<RootCertStore> {
-    let server_cert_file = File::open(server_cert_path)
-        .with_context(|| format!("Failed to open server certificate file: {}", server_cert_path))?;
-    let mut server_reader = BufReader::new(server_cert_file);
-    
-    let server_certs = rustls_pemfile::certs(&mut server_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .context("Failed to parse server certificate")?;
-    
+    let server_certs = CertificateDer::pem_file_iter(server_cert_path)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .with_context(|| format!("Failed to read server certificate from {}", server_cert_path))?;
+
     if server_certs.is_empty() {
         anyhow::bail!("No certificates found in server certificate file");
     }
-    
+
     // Create root certificate store with the server's certificate
     let mut root_store = RootCertStore::empty();
     for cert in server_certs {
