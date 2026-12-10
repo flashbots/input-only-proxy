@@ -150,7 +150,7 @@ async fn main() -> Result<()> {
         eprintln!("Example: {} 127.0.0.1:27018 client-cert.pem server-cert.pem", args[0]);
         eprintln!("");
         eprintln!("Generate client-cert.pem using:");
-        eprintln!("  ./ssh_to_tls_cert.py ~/.ssh/id_ed25519 client-cert.pem");
+        eprintln!("  ./ssh_to_tls_cert.py ~/.ssh/id_mldsa44_ed25519 client-cert.pem");
         eprintln!("");
         eprintln!("Optional: Provide server-cert.pem for proper certificate verification");
         eprintln!("Without server-cert.pem, any server certificate will be accepted (testing only)");
@@ -239,6 +239,9 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
     
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         vec![
+            rustls::SignatureScheme::ML_DSA_44,
+            rustls::SignatureScheme::ML_DSA_65,
+            rustls::SignatureScheme::ML_DSA_87,
             rustls::SignatureScheme::ED25519,
             rustls::SignatureScheme::RSA_PSS_SHA256,
             rustls::SignatureScheme::RSA_PSS_SHA384,
