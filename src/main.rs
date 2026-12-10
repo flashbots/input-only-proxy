@@ -13,11 +13,11 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use clap::Parser;
 use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DistinguishedName, SignatureScheme};
 use std::fs::File;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -256,24 +256,16 @@ fn load_cert_and_key(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    use rustls_pemfile::{certs, private_key};
-
-    // Load certificate
-    let mut cert_reader = BufReader::new(File::open(cert_path)
-        .with_context(|| format!("Failed to open certificate file: {:?}", cert_path))?);
-    let certs = certs(&mut cert_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .context("Failed to parse certificates")?;
+    let certs = CertificateDer::pem_file_iter(cert_path)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .with_context(|| format!("Failed to read certificates from {:?}", cert_path))?;
 
     if certs.is_empty() {
         bail!("No certificates found in file: {:?}", cert_path);
     }
 
-    // Load private key
-    let mut key_reader = BufReader::new(File::open(key_path)
-        .with_context(|| format!("Failed to open key file: {:?}", key_path))?);
-    let key = private_key(&mut key_reader)?
-        .ok_or_else(|| anyhow::anyhow!("No private key found in file: {:?}", key_path))?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .with_context(|| format!("Failed to read private key from {:?}", key_path))?;
 
     info!("Loaded server certificate from: {:?}", cert_path);
     info!("Loaded server key from: {:?}", key_path);
